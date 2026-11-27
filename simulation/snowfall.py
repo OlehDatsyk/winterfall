@@ -92,6 +92,28 @@ class Snowfall:
         else:
             self._spawn_budget = 0.0
 
+    def melt(self, heat: np.ndarray, y0: int, x0: int, threshold: float = 0.18):
+        """Remove near flakes that fall into hot flame cells.
+
+        ``heat`` is the fire's displayed heat buffer whose top-left cell sits at
+        grid (y0, x0). Returns the x/y positions of the melted flakes so the
+        fire can release a puff of steam there.
+        """
+        p = self.pool
+        idx = np.flatnonzero(p.alive & (p["z"] >= self.BEHIND))
+        if idx.size == 0:
+            return np.empty(0, np.float32), np.empty(0, np.float32)
+        by = np.floor(p["y"][idx]).astype(np.int64) - y0
+        bx = np.floor(p["x"][idx]).astype(np.int64) - x0
+        fh, fw = heat.shape
+        inside = (by >= 0) & (by < fh) & (bx >= 0) & (bx < fw)
+        hot = np.zeros(idx.size, bool)
+        hot[inside] = heat[by[inside], bx[inside]] > threshold
+        hit = idx[hot]
+        xs, ys = p["x"][hit].copy(), p["y"][hit].copy()
+        p.alive[hit] = False
+        return xs, ys
+
     def draw(self, canvas: Canvas, behind: bool) -> None:
         p = self.pool
         z = p["z"]

@@ -61,8 +61,11 @@ class Lighting:
         col = canvas.colors
         # multiplicative term brightens reflective surfaces (snow) more than dark
         # bark; the additive term guarantees even dark wood picks up warm light.
-        lit_col = col * ambient * (1.0 + g * 1.6 * self._glow_rgb) + g * 90.0 * self._glow_rgb
-        col[lit] = lit_col[lit]
+        warm = g * self._glow_rgb                        # (h, w, 3)
+        lit_col = (1.0 + 1.6 * warm) * ambient
+        lit_col *= col
+        lit_col += 90.0 * warm
+        np.copyto(col, lit_col, where=lit[..., None])
 
     def atmosphere(self, glow_level: float, moon_level: float,
                    fog_density: np.ndarray | None) -> np.ndarray:

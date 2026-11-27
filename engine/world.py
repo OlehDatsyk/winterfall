@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from config import SEED, Settings
+from config import PHYSICS, SEED, Settings
 from engine.animation import Smoothed, noise1
 from engine.canvas import Canvas
 from engine.layout import Layout
@@ -12,6 +12,7 @@ from engine.lighting import Lighting
 from simulation.fire import Campfire
 from simulation.fireflies import Fireflies
 from simulation.fog import Fog
+from simulation.meteors import Meteors
 from simulation.forest import build_landscape
 from simulation.snowfall import Snowfall
 from simulation.stars import Moon, StarField
@@ -59,6 +60,7 @@ class World:
         self.snow = Snowfall(L, rng, glyph_ok)
         self.fire = Campfire(L, rng)
         self.flies = Fireflies(L, rng)
+        self.meteors = Meteors(L, rng, PHYSICS.meteors_per_minute)
         self.fog = Fog(L, rng)
         self.lighting = Lighting(L)
         self.canvas = Canvas(L.w, L.h)
@@ -128,6 +130,10 @@ class World:
 
         self.snow.update(dt, t, wind, s.snow, snow)
         self.fire.update(dt, t, fire, wind)
+        # snowflakes that drift into the flames hiss away as steam
+        mx, my = self.snow.melt(self.fire.display, self.fire.y0, self.fire.x0)
+        self.fire.add_steam(mx, my)
+        self.meteors.update(dt)
         self.fog.update(dt, wind)
         self._update_derived()
 
@@ -142,6 +148,7 @@ class World:
         c.copy_from(self.static)                      # forest, ground, fallen logs
         self.moon.draw(c, self.moon_level.value)      # behind trees
         self.stars.draw(c, t)                         # only in open sky
+        self.meteors.draw(c)                          # shooting stars, behind trees
         self.snow.draw(c, behind=True)                # distant flakes behind trees
         self.fire.draw_smoke(c)
         self.flies.draw(c, t, self.flies_level.value)

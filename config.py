@@ -136,6 +136,7 @@ class Palette:
     )
     ember: tuple[int, int, int] = (255, 96, 24)
     smoke: tuple[int, int, int] = (118, 112, 106)
+    steam: tuple[int, int, int] = (200, 204, 212)
     firefly: tuple[int, int, int] = (226, 220, 84)
 
     glow: tuple[int, int, int] = (255, 140, 52)
@@ -165,6 +166,8 @@ class Physics:
     fire_step_hz: float = 22.0       # heat-propagation steps per second
     spark_rate: float = 9.0          # sparks per second at fire 1.0
     smoke_rate: float = 5.0          # smoke puffs per second at fire 1.0
+    crackle_rate: float = 0.22       # spark bursts per second at fire 1.0
+    meteors_per_minute: float = 2.5  # average shooting stars per minute
     max_sparks: int = 220
     max_smoke: int = 160
 

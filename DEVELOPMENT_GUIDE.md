@@ -87,27 +87,85 @@ the glow, are corrected with it.
    follows from the window width. Leftover pixels are split evenly so the
    grid stays centred. Characters are never stretched.
 2. **Background light.** The world's atmosphere map (fire halo, moon halo,
-   fog haze) and a grid-resolution bloom are combined into one
-   `(rows × cols)` image. It is smooth-scaled up to the pixel size of the
-   grid and added to the screen *before* the glyphs are drawn, which puts a
-   soft light behind them.
+   fog haze), a grid-resolution bloom and the background colour are combined
+   into one `(rows × cols)` image. This image paints the whole scene area
+   before the glyphs are drawn, which puts a soft light behind them. Only the
+   margins and the status row are cleared with a fill.
    - The bloom is each cell's colour × the ink coverage of its glyph
      (measured once per font) × a soft brightness threshold, then a small
-     separable blur.
-   - It looks like a screen-space bloom but costs almost nothing.
-3. **Glyphs.** Each colour channel is reduced to 5 bits (`>> 3`), and the
-   code point and colour are packed into one integer key. Surfaces are cached
-   by that key. After the first second almost every glyph comes from the
-   cache, so a frame is a single `Surface.blits()` call. The cache is cleared
-   if it grows past 40,000 entries.
+     separable blur. It looks like a screen-space bloom but costs almost
+     nothing.
+   - **Scaling.** On grids wider than 1000 px, the map is smooth-scaled to
+     exactly half the grid's pixel size, then enlarged 2× with a
+     nearest-neighbour scale written straight into the screen. Pygame has a
+     fast path for an exact integer factor of 2 (a factor of 3 or 4 is more
+     than twice as slow). Because the map is a smooth gradient, the 2× step
+     is invisible. At 4K this cuts the haze from about 25 ms to 6 ms.
+3. **Glyphs.**
+   - **Cache key.** Each colour channel is reduced to 5 bits (`>> 3`), and
+     the code point and colour are packed into one integer key.
+   - **Cache entries.** Each glyph is rendered once per key, cropped to its
+     ink bounding box and stored with premultiplied alpha as
+     `(surface, dx, dy)`.
+   - **Blending.** Cropping removes about two thirds of the pixels to blend,
+     and `BLEND_PREMULTIPLIED` is Pygame's fastest alpha path. Together they
+     make 4K glyph drawing about 2.5× faster.
+   - **Python work per frame.** `np.unique` groups the visible cells by key,
+     so the Python code runs once per *distinct* glyph (a few thousand), not
+     once per cell (10–20 thousand). Positions are computed with NumPy, and
+     the blit list is assembled by `zip()` / `itertools.repeat()` in C. A
+     frame is then one `Surface.blits()` call.
+   - **Skipped cells and cache size.** Cells dimmer than about 12/255 are
+     skipped, because they would be invisible against the haze. The cache
+     is cleared if it grows past 40,000 entries.
 4. **Missing glyphs.** `glyph_ok()` compares a rendered character with the
    font's "no glyph" box. Missing characters (such as `·`, `°` or `✦`) are
    replaced from a fallback table.
 5. **UI.** The status bar and help box are drawn last, straight onto the
-   screen.
+   screen. Status-bar text surfaces are cached by `(text, colour)`.
 
-Typical cost at 200 × 69 cells: about 1 ms to update, 5 ms to compose and
-15 ms to draw, against a 41 ms budget at 24 fps.
+Measured cost per frame, simulation included (the budget is 41 ms at 24 fps):
+
+| Screen | Grid | Update + compose | Draw | Total |
+|---|---|---|---|---|
+| 1920 × 1080 | 274 × 67 | ≈ 5 ms | ≈ 16 ms | ≈ 21 ms |
+| 2560 × 1440 | 284 × 72 | ≈ 6 ms | ≈ 20 ms | ≈ 26 ms |
+| 3840 × 2160 | 256 × 67 | ≈ 5 ms | ≈ 25 ms | ≈ 30 ms |
+
+To benchmark another size, run
+`python main.py --capture out.png --size 4k --seconds 4`. It prints
+`ms_per_frame`.
+
+### Window, fullscreen and export (`main.py`, `engine/recorder.py`)
+
+- **Fullscreen.** `--fullscreen` / F11 opens the display at its native
+  resolution and hides the cursor.
+- **Oversized windows.** A window larger than the monitor (for example
+  `--size 4k` on a 1080p screen) is scaled down to fit, keeping its aspect
+  ratio.
+- **`--size`** accepts `WIDTHxHEIGHT` or presets: `1080p`, `1440p` / `2k`,
+  `2160p` / `4k` and others.
+- **`--capture` and `--record`.** These run with SDL's dummy video driver,
+  so any resolution can be rendered on any machine. `Recorder` saves
+  numbered PNG frames. If `shutil.which("ffmpeg")` finds ffmpeg, it encodes
+  them into an MP4 with
+  `-c:v libx264 -crf 16 -pix_fmt yuv420p -movflags +faststart`. Frames are
+  simulated with a fixed `dt = 1/fps`, so a recording is smooth even when a
+  4K PNG takes longer than a frame to save.
+
+### Saved settings (`engine/prefs.py`)
+
+- **What is saved.** `App.run()` saves the adjustable settings to
+  `settings.json` in the user's config folder when the app quits. The next
+  start loads them back.
+- **Validation.** Values are checked when loaded:
+  - unknown keys are ignored,
+  - wrong types (including `1` for a boolean) are ignored,
+  - numbers outside `LIMITS` are clamped,
+  - a damaged file falls back to the defaults.
+- **Exceptions.** Pause and help are never saved. Offscreen runs and
+  `--fresh` ignore the file. The `WINTERFALL_CONFIG_DIR` environment variable
+  overrides the folder, which the tests use.
 
 ---
 
@@ -256,6 +314,33 @@ loop over cells.
 - **Smoke.** Spawned at the flame tip. It rises slowly, is pushed by wind
   and noise, and ages through `0 O` → `o` → `~ -` → `.` while fading. It is
   drawn only over distant cells (`min_far`).
+- **Crackle.**
+  - **Bursts.** With probability `Physics.crackle_rate × level` per second,
+    the fire throws 8–18 fast sparks in a fan of ±63° from the lower half of
+    the flame.
+  - **Flash.** It sets `crackle = 1`, which decays as `e^(−9t)` and is added
+    to the flicker. Both the flame and its glow flash briefly.
+- **Melting snow.** After the fire step, `World.update()` calls
+  `Snowfall.melt(fire.display, fire.y0, fire.x0)`.
+  - **Which flakes melt.** Near flakes (`z ≥ 0.45`) whose cell lies in the
+    heat buffer with displayed heat above 0.18 are removed.
+  - **Steam.** Their positions go to `Campfire.add_steam()`, which spawns
+    short-lived wisps in the smoke pool with `steam = 1`. Steam is drawn as
+    pale `' . , `` instead of grey smoke.
+  - **Distant flakes are left alone.** They sit visually behind the flames
+    and are hidden there anyway.
+
+### Shooting stars (`simulation/meteors.py`)
+
+- **Spawning.** A pool of 3 particles. The spawn chance per frame is
+  `rate_per_min / 60 × dt`, with `Physics.meteors_per_minute = 2.5` by
+  default.
+- **Motion.** A meteor starts high in the sky and travels 55–95 columns per
+  second sideways, sloping slightly downwards. It lives for 0.45–0.9 s and
+  fades as `1 − age²`, so it is bright at first and dies quickly.
+- **Drawing.** A 7-glyph trail `* + - ~ - . .` is drawn back along the path,
+  one column per glyph, with `only_free`. Meteors therefore pass behind
+  trees and the moon.
 
 ---
 
@@ -302,40 +387,45 @@ band(y)       = exp(−((y − 0.64 h) / (0.14 h))²) + 0.18 · (high haze)
 
 ## 8. Adding a new effect
 
-Example: a shooting star.
+Example: falling clumps of snow that drop off branches now and then.
+`simulation/meteors.py` is a complete real example of the same pattern.
 
-1. **Create `simulation/meteors.py`:**
+1. **Create `simulation/clumps.py`:**
 
    ```python
    import numpy as np
-   from engine.canvas import Canvas, codes
+   from engine.canvas import Canvas
    from engine.particles import ParticlePool
 
-   class Meteors:
-       def __init__(self, layout, rng):
+   class SnowClumps:
+       def __init__(self, layout, rng, trees):
            self.layout, self.rng = layout, rng
-           self.pool = ParticlePool(4, ("x", "y", "age"))
+           self.trees = [t for t in trees if t.layer == 2]   # near trees only
+           self.pool = ParticlePool(8, ("x", "y", "vy", "age"))
 
        def update(self, dt):
-           if self.rng.random() < dt * 0.05:     # about one every 20 s
-               self.pool.spawn(1, x=self.rng.random() * self.layout.w, y=0, age=0)
+           if self.trees and self.rng.random() < dt * 0.1:   # about one every 10 s
+               t = self.trees[int(self.rng.integers(len(self.trees)))]
+               y = self.rng.uniform(max(t.apex, 0), t.base - 2)
+               self.pool.spawn(1, x=t.cx + self.rng.uniform(-t.hw, t.hw) * 0.6,
+                               y=y, vy=0.0, age=0.0)
            p = self.pool
            a = p.alive
-           p["x"][a] += 40 * dt
-           p["y"][a] += 12 * dt
+           p["vy"][a] += 30 * dt                             # gravity, rows/s²
+           p["y"][a] += p["vy"][a] * dt
            p["age"][a] += dt
-           p.kill(p.alive & (p["age"] > 1.2))
+           p.kill(p.alive & (p["y"] >= self.layout.h))
 
        def draw(self, canvas: Canvas):
            p = self.pool
            a = p.alive
            canvas.put(p["y"][a].astype(int), p["x"][a].astype(int), ord("*"),
-                      (255, 255, 255), emissive=True, far=1.0, only_free=True)
+                      (230, 235, 245), far=0.2)
    ```
 
-2. **Create it** in `World.__init__`, call `update(dt)` in `World.update`,
-   and call `draw(c)` in `World.compose()` at the right depth (just after the
-   stars).
+2. **Create it** in `World.__init__` (pass `self.trees`), call `update(dt)`
+   in `World.update`, and call `draw(c)` in `World.compose()` at the right
+   depth (here: next to the foreground snow).
 3. **Add a setting**, if it needs one, to `Settings`, `LIMITS`, the status
    bar, the help box and `App.handle_key`.
 4. **Add a test** in `tests/`. Worlds build headless, so you can assert on
@@ -358,6 +448,7 @@ Guidelines:
 | Colours | `Palette` in `config.py`. The fire uses `fire_ramp` stops of the form `(heat, rgb)`. |
 | Where things are | `Composition`: `ground_y`, `fire_x`, `fire_height`, `flame_ratio`, `moon_*`, `fog_*` |
 | Amount of stars, snow and fireflies | `Physics.star_density`, `snow_per_cell`, `flies_per_cell` |
+| Shooting stars, crackle | `Physics.meteors_per_minute`, `Physics.crackle_rate` |
 | Tree textures | `NEEDLES` and `SNOW_GLYPHS` in `simulation/forest.py` |
 | Number and size of trees | `plan_trees()` in `simulation/forest.py` |
 | Flame glyphs | `FIRE_LEVELS` in `simulation/fire.py` |
@@ -391,3 +482,4 @@ python -m pytest
 | `test_fire.py` | Heat bounds, rising flame, animation, extinguishing, determinism, wind lean, pool limits, centred drawing |
 | `test_particles.py` | Pool capacity, snow density over 30 simulated seconds, wrapping, gravity, switching off, wind |
 | `test_world.py` | Many grid sizes, element counts, determinism, pause and speed, smooth toggles, status bar, help box, reset, animation helpers |
+| `test_features.py` | Shooting stars (spawn, motion, expiry), snow melting into steam (near flakes only), crackle bursts, a 20-second run with every feature, `--size` presets and invalid sizes, saved settings (round trip, damaged files, clamping, missing file) |

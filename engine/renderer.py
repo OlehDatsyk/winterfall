@@ -16,6 +16,7 @@ hit and drawing a frame is a single ``Surface.blits`` call.
 from __future__ import annotations
 
 import os
+from itertools import repeat
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,7 @@ FALLBACK = {"·": ".", "°": "o", "✦": "*", "•": "*"}
 CACHE_LIMIT = 40000
 NOTDEF = "\U000F0000"          # private-use code point no font defines
 LUT_SIZE = 0x2800              # coverage table covers ASCII .. Dingbats
+HAZE_MAX_W = 1000              # widest intermediate haze surface (pixels)
 
 
 def _bundled_font() -> Path | None:
@@ -93,8 +95,23 @@ class Renderer:
         xs = self.ox + np.arange(self.cols) * self.cell_w
         ys = self.oy + np.arange(self.rows) * self.cell_h
         gx, gy = np.meshgrid(xs, ys)
-        self._pos = list(zip(gx.ravel().tolist(), gy.ravel().tolist(), strict=True))
+        self._px = gx.ravel().astype(np.int64)
+        self._py = gy.ravel().astype(np.int64)
         self._build_coverage()
+        # intermediate haze surface: exactly 1/2 of the grid's pixel
+        # size on large screens (Pygame has a fast path for integer nearest
+        # scaling), none (direct smooth scale) on small ones
+        gw, gh = self.cols * self.cell_w, (self.rows - 1) * self.cell_h
+        k = 1
+        while gw // k > HAZE_MAX_W and k < 2:      # 2x has a fast path; 4x does not
+            k *= 2
+        self._haze_mid = None
+        if k > 1 and gw % k == 0 and gh % k == 0:
+            self._haze_mid = pygame.Surface((gw // k, gh // k))
+        elif k > 1:
+            self._haze_mid = pygame.Surface((max(1, round(gw / k)), max(1, round(gh / k))))
+        self._text_cache: dict[tuple, pygame.Surface] = {}
+        self._bg = np.array(self.cfg.background, np.float32)
 
     def _build_coverage(self) -> None:
         """Ink coverage (0..1) of every glyph, used to weight the bloom."""
@@ -144,7 +161,13 @@ class Renderer:
     # ------------------------------------------------------------------
     # drawing
     # ------------------------------------------------------------------
-    def _glyph(self, key: int) -> pygame.Surface:
+    def _glyph(self, key: int) -> tuple:
+        """Render, crop and premultiply one glyph; returns (surface, dx, dy).
+
+        Cropping to the ink bounds roughly halves the number of pixels each
+        blit has to blend, and premultiplied alpha uses Pygame's fastest
+        blending path - together this is what keeps 1440p/4K at full speed.
+        """
         cp = key >> 15
         r = ((key >> 10) & 31) * 8 + 4
         g = ((key >> 5) & 31) * 8 + 4
@@ -155,30 +178,65 @@ class Renderer:
         if len(self.cache) > CACHE_LIMIT:
             self.cache.clear()
         surf = self.font.render(ch, True, (r, g, b))
-        self.cache[key] = surf
-        return surf
+        box = surf.get_bounding_rect()
+        if box.w == 0 or box.h == 0:
+            entry = (None, 0, 0)
+        else:
+            entry = (surf.subsurface(box).copy().premul_alpha(), box.x, box.y)
+        self.cache[key] = entry
+        return entry
+
+    def _draw_haze(self, screen: pygame.Surface, canvas: Canvas,
+                   atmosphere: np.ndarray | None) -> None:
+        """Soft light behind the characters.
+
+        The world's atmosphere (fire halo, moon halo, fog) plus a bloom computed
+        at grid resolution, so bright glyphs glow softly like characters on a
+        real display at night. The map has one pixel per cell; it is smooth-
+        scaled to an intermediate size and then enlarged with a cheap nearest-
+        neighbour scale straight into the screen. The map is a smooth gradient,
+        so the second step is invisible but saves ~70 % of the cost at 4K.
+        """
+        h, w = canvas.h, canvas.w
+        area = self._scene_rect(screen, h, w)
+        atm = np.zeros((h, w, 3), np.float32) if atmosphere is None else atmosphere.copy()
+        if self.cfg.bloom > 0:
+            atm += self._cell_bloom(canvas)
+        atm += self._bg
+        np.clip(atm, 0, 255, out=atm)
+        small = pygame.surfarray.make_surface(np.ascontiguousarray(atm.astype(np.uint8).transpose(1, 0, 2)))
+        dest = screen.subsurface(area)
+        mid = self._haze_mid
+        if mid is None:
+            pygame.transform.smoothscale(small, area.size, dest)
+        else:
+            pygame.transform.smoothscale(small, mid.get_size(), mid)
+            pygame.transform.scale(mid, area.size, dest)
+
+    def _scene_rect(self, screen: pygame.Surface, h: int, w: int) -> pygame.Rect:
+        return pygame.Rect(self.ox, self.oy, w * self.cell_w, h * self.cell_h).clip(screen.get_rect())
 
     def draw(self, screen: pygame.Surface, canvas: Canvas, atmosphere: np.ndarray | None,
              status: list[tuple[str, tuple[int, int, int]]], help_box: list[str] | None) -> None:
-        screen.fill(self.cfg.background)
         h, w = canvas.h, canvas.w
+        # the haze repaints the whole scene area, so only the margins and the
+        # status row need clearing (saves a full-screen fill at 4K)
+        area = self._scene_rect(screen, h, w)
+        sw, sh = screen.get_size()
+        bg = self.cfg.background
+        screen.fill(bg, (0, 0, sw, area.top))
+        screen.fill(bg, (0, area.bottom, sw, sh - area.bottom))
+        screen.fill(bg, (0, area.top, area.left, area.h))
+        screen.fill(bg, (area.right, area.top, sw - area.right, area.h))
 
-        # 1) soft light behind the characters: the world's atmosphere (fire
-        #    halo, moon halo, fog) plus a bloom computed at grid resolution, so
-        #    bright glyphs glow softly like characters on a real display at night
-        if atmosphere is not None or self.cfg.bloom > 0:
-            atm = np.zeros((h, w, 3), np.float32) if atmosphere is None else atmosphere.copy()
-            if self.cfg.bloom > 0:
-                atm += self._cell_bloom(canvas)
-            atm = np.clip(atm, 0, 255).astype(np.uint8)
-            small = pygame.surfarray.make_surface(np.ascontiguousarray(atm.transpose(1, 0, 2)))
-            big = pygame.transform.smoothscale(small, (w * self.cell_w, h * self.cell_h))
-            screen.blit(big, (self.ox, self.oy), special_flags=pygame.BLEND_RGB_ADD)
+        # 1) background haze + bloom
+        self._draw_haze(screen, canvas, atmosphere)
 
         # 2) the character grid
         q = np.clip(canvas.colors, 0, 255).astype(np.int64) >> 3
         keys = (canvas.chars.astype(np.int64) << 15) | (q[..., 0] << 10) | (q[..., 1] << 5) | q[..., 2]
-        visible = (canvas.chars != EMPTY) & (q.max(axis=-1) > 0)
+        # glyphs dimmer than ~12/255 are invisible against the haze; skip them
+        visible = (canvas.chars != EMPTY) & (q.max(axis=-1) > 1)
         flat = np.flatnonzero(visible.ravel())
         # canvas rows map 1:1 onto the first ``h`` grid rows
         cols = self.cols
@@ -187,18 +245,25 @@ class Renderer:
             grid_idx = fy * cols + fx
         else:
             grid_idx = flat
-        kl = keys.ravel()[flat].tolist()
-        pos = self._pos
-        cache = self.cache
-        make = self._glyph
-        blits = []
-        append = blits.append
-        for k, i in zip(kl, grid_idx.tolist(), strict=True):
-            g = cache.get(k)
-            if g is None:
-                g = make(k)
-            append((g, pos[i]))
-        screen.blits(blits, doreturn=False)
+        # Group the cells by glyph key so the Python-level work is done once
+        # per *distinct* glyph (a few thousand) instead of once per cell
+        # (10-20 thousand); positions are computed with NumPy and the blit
+        # sequence is assembled by C-level zip().
+        if flat.size:
+            uk, inv = np.unique(keys.ravel()[flat], return_inverse=True)
+            cache, make = self.cache, self._glyph
+            entries = [cache.get(k) or make(k) for k in uk.tolist()]
+            surfs = [e[0] for e in entries]
+            ok = np.fromiter((s is not None for s in surfs), bool, len(surfs))
+            dxy = np.array([(e[1], e[2]) for e in entries], np.int64).reshape(-1, 2)
+            keep = ok[inv]
+            inv, gi = inv[keep], grid_idx[keep]
+            xs = (self._px[gi] + dxy[inv, 0]).tolist()
+            ys = (self._py[gi] + dxy[inv, 1]).tolist()
+            seq = [surfs[j] for j in inv.tolist()]
+            screen.blits(zip(seq, zip(xs, ys, strict=True), repeat(None),  # noqa: B905 - repeat() is endless
+                             repeat(pygame.BLEND_PREMULTIPLIED)),
+                         doreturn=False)
 
         # 3) status bar on the last row
         self._draw_status(screen, status)
@@ -225,7 +290,12 @@ class Renderer:
         return v * (0.42 * self.cfg.bloom)
 
     def _text(self, screen, x_cell: int, y_cell: int, text: str, color) -> None:
-        surf = self.font.render(text, True, color)
+        key = (text, color)
+        surf = self._text_cache.get(key)
+        if surf is None:
+            if len(self._text_cache) > 512:
+                self._text_cache.clear()
+            surf = self._text_cache[key] = self.font.render(text, True, color)
         screen.blit(surf, (self.ox + x_cell * self.cell_w, self.oy + y_cell * self.cell_h))
 
     def _draw_status(self, screen, segments) -> None:

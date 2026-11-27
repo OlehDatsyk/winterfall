@@ -40,6 +40,7 @@ FIRE_LEVELS = (
 )
 SPARK_GLYPHS = codes("*'.`,")
 SMOKE_GLYPHS = (codes("0O"), codes("O0o"), codes("o~-"), codes("~-.'"))
+STEAM_GLYPHS = codes("'.,`")
 
 
 def _ramp(stops) -> tuple[np.ndarray, np.ndarray]:
@@ -71,10 +72,11 @@ class Campfire:
         self._cell_hash = hash01((gy * 7919 + gx * 104729).astype(np.int64), 17)
 
         self.sparks = ParticlePool(PHYSICS.max_sparks, ("x", "y", "vx", "vy", "age", "life"))
-        self.smoke = ParticlePool(PHYSICS.max_smoke, ("x", "y", "vx", "vy", "age", "life", "seed"))
+        self.smoke = ParticlePool(PHYSICS.max_smoke, ("x", "y", "vx", "vy", "age", "life", "seed", "steam"))
         self._spark_acc = 0.0
         self._smoke_acc = 0.0
         self.flicker = 1.0
+        self.crackle = 0.0          # 1 right after a spark burst, decays quickly
         self.top_row = float(layout.fire_base)
         self._build_logs()
 
@@ -119,7 +121,9 @@ class Campfire:
         for _ in range(self.stepper.advance(dt)):
             self.step(level, wind)
             self.t += self.stepper.step
-        self.flicker = (0.82 + 0.20 * noise1(t * 6.5, 41) + 0.08 * noise1(t * 17.0, 43)) * min(level / 1.7, 1.5)
+        self.crackle *= np.exp(-dt * 9.0)
+        self.flicker = (0.82 + 0.20 * noise1(t * 6.5, 41) + 0.08 * noise1(t * 17.0, 43)
+                        + 0.18 * self.crackle) * min(level / 1.7, 1.5)
         self._update_top()
         self._update_sparks(dt, level, wind)
         self._update_smoke(dt, level, wind)
@@ -143,6 +147,19 @@ class Campfire:
                     vx=wind * 0.7 + rng.normal(0, 1.6, n),
                     vy=-rng.uniform(5.0, 12.0, n),
                     age=0.0, life=rng.uniform(0.5, 1.9, n))
+        # crackle: now and then a pocket of sap pops and throws a burst of
+        # fast sparks in a fan, briefly brightening the flame
+        if level > 0.2 and rng.random() < PHYSICS.crackle_rate * dt * min(level, 2.5):
+            k = int(rng.integers(8, 18))
+            ang = rng.uniform(-1.1, 1.1, k)
+            spd = rng.uniform(9.0, 18.0, k)
+            p.spawn(k,
+                    x=L.fire_x + rng.normal(0, L.flame_w * 0.15, k),
+                    y=rng.uniform(L.fire_base - L.fire_h * 0.45, L.fire_base - 1, k),
+                    vx=np.sin(ang) * spd / L.aspect * 0.5 + wind * 0.5,
+                    vy=-np.cos(ang) * spd,
+                    age=0.0, life=rng.uniform(0.4, 1.2, k))
+            self.crackle = 1.0
         a = p.alive
         if a.any():
             p["age"][a] += dt
@@ -164,7 +181,7 @@ class Campfire:
                     vx=wind * 0.35 + rng.normal(0, 0.5, n),
                     vy=-rng.uniform(1.6, 3.2, n),
                     age=0.0, life=rng.uniform(2.5, 5.0, n),
-                    seed=rng.random(n) * 1000)
+                    seed=rng.random(n) * 1000, steam=0.0)
         a = p.alive
         if a.any():
             p["age"][a] += dt
@@ -325,6 +342,16 @@ class Campfire:
         canvas.put(ys[blink], xs[blink], SPARK_GLYPHS[gi][blink],
                    self.heat_color(heat)[blink], emissive=True, far=0.0)
 
+    def add_steam(self, xs: np.ndarray, ys: np.ndarray) -> None:
+        """A snowflake hit the flame: release a tiny, short-lived wisp of steam."""
+        n = xs.size
+        if n == 0:
+            return
+        rng = self.rng
+        self.smoke.spawn(n, x=xs, y=ys - 1.0, vx=rng.normal(0, 0.8, n),
+                         vy=-rng.uniform(3.0, 5.0, n), age=0.0,
+                         life=rng.uniform(0.35, 0.7, n), seed=rng.random(n) * 1000, steam=1.0)
+
     def draw_smoke(self, canvas: Canvas) -> None:
         p = self.smoke
         a = p.alive
@@ -337,8 +364,12 @@ class Campfire:
         for s, g in enumerate(SMOKE_GLYPHS):
             sel = stage == s
             chars[sel] = g[seed[sel] % g.size]
+        steam = p["steam"][a] > 0.5
+        if steam.any():
+            chars[steam] = STEAM_GLYPHS[seed[steam] % STEAM_GLYPHS.size]
         fade = (1.0 - frac) ** 0.9
         cols = np.array(PALETTE.smoke, np.float32) * (0.25 + 0.75 * fade)[:, None]
+        cols[steam] = np.array(PALETTE.steam, np.float32) * fade[steam, None]
         ys = np.floor(p["y"][a]).astype(np.int64)
         xs = np.floor(p["x"][a]).astype(np.int64)
         canvas.put(ys, xs, chars, cols, far=0.35, min_far=0.5, skip_emissive=True)

@@ -20,13 +20,39 @@ warnings.filterwarnings("ignore", message="pkg_resources is deprecated")
 import pygame  # noqa: E402
 
 from config import LIMITS, SEED, DisplayConfig, Settings  # noqa: E402
+from engine import prefs  # noqa: E402
 from engine.animation import FpsMeter  # noqa: E402
+from engine.recorder import Recorder  # noqa: E402
 from engine.renderer import Renderer, set_dpi_awareness  # noqa: E402
 from engine.world import World  # noqa: E402
 from ui.help_screen import help_box  # noqa: E402
 from ui.status_bar import status_segments  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
+
+# Named resolutions accepted by --size ("2K" is used here in its common
+# consumer meaning, 2560 x 1440 / QHD).
+SIZE_PRESETS = {
+    "720p": (1280, 720), "hd": (1280, 720),
+    "1080p": (1920, 1080), "fhd": (1920, 1080), "fullhd": (1920, 1080),
+    "1440p": (2560, 1440), "2k": (2560, 1440), "qhd": (2560, 1440),
+    "2160p": (3840, 2160), "4k": (3840, 2160), "uhd": (3840, 2160),
+}
+
+
+def parse_size(text: str) -> tuple[int, int]:
+    """'1280x800', '1080p', '2k', '4k' ... -> (width, height)."""
+    key = text.strip().lower().replace(" ", "").replace("-", "")
+    if key in SIZE_PRESETS:
+        return SIZE_PRESETS[key]
+    try:
+        w, h = (int(v) for v in key.split("x"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid size {text!r}: use WIDTHxHEIGHT or one of {', '.join(SIZE_PRESETS)}") from None
+    if w < 160 or h < 120:
+        raise argparse.ArgumentTypeError("size must be at least 160x120")
+    return w, h
 
 
 def adjust(settings: Settings, name: str, direction: int) -> None:
@@ -36,10 +62,13 @@ def adjust(settings: Settings, name: str, direction: int) -> None:
 
 
 class App:
-    def __init__(self, cfg: DisplayConfig, seed: int) -> None:
+    def __init__(self, cfg: DisplayConfig, seed: int, remember: bool = False) -> None:
         self.cfg = cfg
         self.seed = seed
         self.settings = Settings()
+        self.remember = remember
+        if remember:
+            prefs.load(self.settings)
         self.fps = FpsMeter(window=cfg.target_fps)
         self.fullscreen = cfg.fullscreen
         self.windowed_size = cfg.window_size
@@ -55,9 +84,27 @@ class App:
         if self.fullscreen:
             screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
         else:
-            screen = pygame.display.set_mode(self.windowed_size, pygame.RESIZABLE)
+            screen = pygame.display.set_mode(self._fit_to_desktop(self.windowed_size), pygame.RESIZABLE)
         pygame.display.set_caption(self.cfg.title)
+        pygame.mouse.set_visible(not self.fullscreen)   # no cursor over the scene in fullscreen
         return screen
+
+    @staticmethod
+    def _fit_to_desktop(size: tuple[int, int]) -> tuple[int, int]:
+        """Shrink a window that would not fit on the monitor (keeps aspect ratio).
+
+        A 4K window on a 1080p monitor would hang off-screen; use --fullscreen
+        to fill any monitor at its native resolution instead.
+        """
+        if os.environ.get("SDL_VIDEODRIVER") == "dummy":
+            return size                      # offscreen rendering: any size is fine
+        try:
+            dw, dh = pygame.display.get_desktop_sizes()[0]
+        except (pygame.error, IndexError):
+            return size
+        w, h = size
+        scale = min(1.0, dw * 0.92 / w, dh * 0.88 / h)
+        return (int(w * scale), int(h * scale))
 
     def rebuild(self) -> None:
         """(Re)create the character grid and the world for the current window."""
@@ -159,6 +206,8 @@ class App:
             if not self.running:
                 break
             self.frame(dt)
+        if self.remember:
+            prefs.save(self.settings)
 
     def run_headless(self, seconds: float, capture: Path | None, keys: list[str]) -> dict:
         """Simulate ``seconds`` at the target frame rate without waiting (tests/docs)."""
@@ -177,11 +226,29 @@ class App:
                 "grid": (self.renderer.cols, self.renderer.rows),
                 "font_px": self.renderer.font_px}
 
+    def run_record(self, seconds: float, folder: Path, keys: list[str]) -> dict:
+        """Render ``seconds`` of animation offscreen into an image sequence/MP4."""
+        dt = 1.0 / self.cfg.target_fps
+        for k in keys:
+            self.handle_key(getattr(pygame, f"K_{k}"), 0)
+        rec = Recorder(folder, self.cfg.target_fps)
+        frames = max(1, int(seconds * self.cfg.target_fps))
+        for i in range(frames):
+            self.fps.tick(dt)
+            self.frame(dt)
+            rec.add(self.screen)
+            if i % self.cfg.target_fps == 0:
+                print(f"  recorded {i + 1}/{frames} frames", flush=True)
+        video = rec.finish()
+        return {"frames": rec.count, "folder": str(rec.frames_dir), "video": str(video) if video else None,
+                "grid": (self.renderer.cols, self.renderer.rows)}
+
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Winterfall - ASCII winter night simulation")
     p.add_argument("--fullscreen", action="store_true", help="start in fullscreen mode")
-    p.add_argument("--size", default=None, help="window size, e.g. 1280x800")
+    p.add_argument("--size", type=parse_size, default=None,
+                   help="window / output size: WIDTHxHEIGHT or 1080p, 1440p (2k), 2160p (4k)")
     p.add_argument("--fps", type=int, default=None, help="target frame rate (default 24)")
     p.add_argument("--rows", type=int, default=None, help="approximate character rows on screen")
     p.add_argument("--seed", type=int, default=SEED, help="random seed for the scene layout")
@@ -190,7 +257,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--capture", type=Path, default=None,
                    help="render offscreen for --seconds, save a PNG here and exit")
     p.add_argument("--seconds", type=float, default=4.0, help="simulated time for --capture")
-    p.add_argument("--keys", default="", help="comma separated keys to press before --capture, e.g. f,g")
+    p.add_argument("--keys", default="",
+                   help="comma separated keys to press before --capture/--record, e.g. f,g")
+    p.add_argument("--record", type=Path, default=None,
+                   help="render --seconds offscreen into this folder as PNG frames "
+                        "(+ winterfall.mp4 if ffmpeg is installed), then exit")
+    p.add_argument("--fresh", action="store_true",
+                   help="ignore the remembered settings from the last session")
     return p.parse_args(argv)
 
 
@@ -198,25 +271,35 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     cfg = DisplayConfig()
     if args.size:
-        w, h = (int(v) for v in args.size.lower().split("x"))
-        cfg.window_size = (w, h)
+        cfg.window_size = args.size
     if args.fps:
         cfg.target_fps = max(5, args.fps)
     if args.rows:
         cfg.target_rows = max(20, args.rows)
     if args.bloom is not None:
         cfg.bloom = min(2.0, max(0.0, args.bloom))
-    cfg.fullscreen = args.fullscreen and args.capture is None
+    offscreen = args.capture is not None or args.record is not None
+    cfg.fullscreen = args.fullscreen and not offscreen
 
-    if args.capture is not None:
+    if offscreen:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     else:
         set_dpi_awareness()
     pygame.init()
     try:
-        app = App(cfg, args.seed)
-        if args.capture is not None:
-            keys = [k.strip() for k in args.keys.split(",") if k.strip()]
+        # offscreen runs always use the defaults, so their output is reproducible
+        app = App(cfg, args.seed, remember=not (offscreen or args.fresh))
+        keys = [k.strip() for k in args.keys.split(",") if k.strip()]
+        if args.record is not None:
+            print(f"recording {args.seconds:g}s at {cfg.window_size[0]}x{cfg.window_size[1]} ...")
+            info = app.run_record(args.seconds, args.record, keys)
+            print(f"recorded  {info}")
+            if info["video"] is None:
+                frames = Path(info["folder"]) / "frame_%05d.png"
+                print("ffmpeg not found - the frames are ready to encode, e.g.")
+                print(f'  ffmpeg -framerate {cfg.target_fps} -i "{frames}" '
+                      "-c:v libx264 -crf 16 -pix_fmt yuv420p winterfall.mp4")
+        elif args.capture is not None:
             info = app.run_headless(args.seconds, args.capture, keys)
             print(f"captured {args.capture}  {info}")
         else:
