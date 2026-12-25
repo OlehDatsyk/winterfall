@@ -249,6 +249,8 @@ The tests run headless, without opening a window. They cover:
 - shooting stars, melting snow, crackle, the `--size` presets and saved
   settings.
 
+GitHub Actions runs the suite on Python 3.10 to 3.13 for every push to `main` and every pull request, then renders a frame offscreen with `--capture` as an end-to-end check (the image is attached to the run).
+
 ---
 
 ## Troubleshooting
